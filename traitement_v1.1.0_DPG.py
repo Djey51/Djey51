@@ -533,7 +533,6 @@ if sys.platform == "win32":
     _shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
     _shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
     _shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
-    _ole32.CoInitialize.argtypes = [ctypes.c_void_p]
     _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
     _user32.GetForegroundWindow.restype = wintypes.HWND
 
@@ -572,17 +571,89 @@ if sys.platform == "win32":
         dossier, *noms = morceaux
         return [os.path.join(dossier, nom) for nom in noms]
 
-    def demander_dossier() -> str:
-        """Dialogue Windows de choix de dossier."""
-        BIF_RETURNONLYFSDIRS, BIF_NEWDIALOGSTYLE = 0x0001, 0x0040
-        _ole32.CoInitialize(None)  # requis par BIF_NEWDIALOGSTYLE (sans effet si déjà fait)
+    # --- Choix de dossier : explorateur Windows moderne (IFileOpenDialog, objet COM) ---
+    # Il possède une barre d'adresse où l'on peut coller un chemin.
+    # ctypes ne connaît pas COM : on appelle les méthodes par leur numéro dans la
+    # "vtable" (table des fonctions de l'objet), dans l'ordre défini par Windows.
 
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    def _guid(texte: str) -> _GUID:
+        guid = _GUID()
+        _ole32.CLSIDFromString(texte, ctypes.byref(guid))
+        return guid
+
+    def _methode_com(objet, index, *argtypes):
+        """Méthode n° `index` d'un objet COM, renvoyant un HRESULT (0 = succès)."""
+        vtable = ctypes.cast(objet, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        prototype = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *argtypes)
+        return lambda *args: prototype(vtable[index])(objet, *args)
+
+    _ole32.CLSIDFromString.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+    _ole32.CoCreateInstance.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.c_void_p, ctypes.c_void_p]
+    _ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    _ole32.CoUninitialize.argtypes = []
+
+    CLSID_FILE_OPEN_DIALOG = "{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}"
+    IID_IFILE_OPEN_DIALOG = "{D57C7288-D4AD-4768-BE02-9D969532D960}"
+    # Numéros des méthodes utilisées dans la vtable
+    VT_RELEASE, VT_SHOW, VT_SET_OPTIONS, VT_GET_OPTIONS = 2, 3, 9, 10
+    VT_SET_TITLE, VT_GET_RESULT = 17, 20
+    VT_ITEM_GET_DISPLAY_NAME = 5                     # méthode de l'élément choisi (IShellItem)
+    FOS_PICKFOLDERS, FOS_FORCEFILESYSTEM = 0x20, 0x40
+    SIGDN_FILESYSPATH = 0x80058000
+    HRESULT_ANNULE = ctypes.c_long(0x800704C7).value  # l'utilisateur a cliqué sur Annuler
+
+    def _demander_dossier_moderne() -> str:
+        dialogue = ctypes.c_void_p()
+        hr = _ole32.CoCreateInstance(ctypes.byref(_guid(CLSID_FILE_OPEN_DIALOG)), None,
+                                     1,  # CLSCTX_INPROC_SERVER
+                                     ctypes.byref(_guid(IID_IFILE_OPEN_DIALOG)),
+                                     ctypes.byref(dialogue))
+        if hr != 0:
+            raise OSError(f"Création de l'explorateur impossible (HRESULT {hr & 0xFFFFFFFF:#x})")
+        try:
+            options = wintypes.DWORD()
+            _methode_com(dialogue, VT_GET_OPTIONS, ctypes.POINTER(wintypes.DWORD))(ctypes.byref(options))
+            _methode_com(dialogue, VT_SET_OPTIONS, wintypes.DWORD)(
+                options.value | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            _methode_com(dialogue, VT_SET_TITLE, ctypes.c_wchar_p)(TITRE_DIALOGUE_DOSSIER)
+
+            hr = _methode_com(dialogue, VT_SHOW, wintypes.HWND)(_user32.GetForegroundWindow())
+            if hr == HRESULT_ANNULE:
+                return ""
+            if hr != 0:
+                raise OSError(f"Explorateur en échec (HRESULT {hr & 0xFFFFFFFF:#x})")
+
+            element = ctypes.c_void_p()
+            hr = _methode_com(dialogue, VT_GET_RESULT, ctypes.c_void_p)(ctypes.byref(element))
+            if hr != 0 or not element.value:
+                raise OSError(f"Dossier choisi illisible (HRESULT {hr & 0xFFFFFFFF:#x})")
+            try:
+                texte = ctypes.c_void_p()
+                _methode_com(element, VT_ITEM_GET_DISPLAY_NAME, wintypes.DWORD, ctypes.c_void_p)(
+                    SIGDN_FILESYSPATH, ctypes.byref(texte))
+                try:
+                    return ctypes.wstring_at(texte.value) if texte.value else ""
+                finally:
+                    _ole32.CoTaskMemFree(texte)
+            finally:
+                _methode_com(element, VT_RELEASE)()
+        finally:
+            _methode_com(dialogue, VT_RELEASE)()
+
+    def _demander_dossier_ancien() -> str:
+        """Ancienne boîte "arborescence" : secours si l'explorateur moderne échoue."""
+        BIF_RETURNONLYFSDIRS, BIF_NEWDIALOGSTYLE, BIF_EDITBOX = 0x0001, 0x0040, 0x0010
         nom_affiche = ctypes.create_unicode_buffer(260)
         infos = _BROWSEINFOW()
         infos.hwndOwner = _user32.GetForegroundWindow()
         infos.pszDisplayName = ctypes.cast(nom_affiche, ctypes.c_wchar_p)
         infos.lpszTitle = TITRE_DIALOGUE_DOSSIER
-        infos.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+        infos.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX
 
         pidl = _shell32.SHBrowseForFolderW(ctypes.byref(infos))
         if not pidl:  # annulé
@@ -592,6 +663,35 @@ if sys.platform == "win32":
             return chemin.value if _shell32.SHGetPathFromIDListW(pidl, chemin) else ""
         finally:
             _ole32.CoTaskMemFree(pidl)
+
+    def _dans_thread_sta(fonction):
+        """Exécute `fonction` dans un thread COM "STA", comme l'exigent les dialogues
+        de l'explorateur (le thread des callbacks DearPyGui ne l'est pas forcément)."""
+        resultat, erreur = [None], [None]
+
+        def executer():
+            _ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            try:
+                resultat[0] = fonction()
+            except Exception as exc:
+                erreur[0] = exc
+            finally:
+                _ole32.CoUninitialize()
+
+        thread = threading.Thread(target=executer, daemon=True)
+        thread.start()
+        thread.join()
+        if erreur[0] is not None:
+            raise erreur[0]
+        return resultat[0]
+
+    def demander_dossier() -> str:
+        """Choix de dossier : explorateur moderne, ou ancienne boîte en secours."""
+        try:
+            return _dans_thread_sta(_demander_dossier_moderne)
+        except Exception:
+            log.exception("Explorateur moderne indisponible, ancienne boîte utilisée")
+            return _dans_thread_sta(_demander_dossier_ancien)
 
 else:
     def _dialogue_tk(fonction, **options):
@@ -817,8 +917,9 @@ class NomenclatureApp:
             with self._deux_colonnes(largeur_droite=200):
                 with dpg.group():
                     self._texte("Dossier source")
-                    dpg.add_input_text(tag="champ_dossier", readonly=True, width=-20,
-                                       hint="Aucun dossier sélectionné")
+                    dpg.add_input_text(tag="champ_dossier", width=-20,
+                                       hint="Collez un chemin ou cliquez sur Parcourir...",
+                                       callback=self._dossier_saisi)
                 with dpg.group():
                     dpg.add_spacer(height=20)
                     self._bouton("Parcourir...", self._choisir_dossier, "btn_dossier", secondaire=True)
@@ -894,6 +995,10 @@ class NomenclatureApp:
             self.dossier_source = dossier
             dpg.set_value("champ_dossier", dossier)
             self._statut("pret", "Dossier source sélectionné.")
+
+    def _dossier_saisi(self, _sender, valeur) -> None:
+        """Chemin tapé ou collé dans le champ (les guillemets d'un "Copier en tant que chemin" sont retirés)."""
+        self.dossier_source = valeur.strip().strip('"')
 
     def _ouvrir_dialogue(self, dialogue):
         """Ouvre une boîte de dialogue système ; en cas d'échec, l'erreur est affichée et journalisée."""
