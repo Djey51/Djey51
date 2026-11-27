@@ -21,12 +21,11 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
-import tkinter as tk
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog
 
 import dearpygui.dearpygui as dpg
 import pandas as pd
@@ -70,7 +69,14 @@ TYPES_AVEC_RNUM = {"LIGNES_TUYAUTERIE", "ORGANES_ACTIF", "ORGANES_PASSIF"}
 MOTIF_SFP = r"(SFP\d{2})"          # ex : SFP12
 LARGEUR_COLONNE_MAX = 60           # largeur max d'une colonne Excel (caractères)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+# Journal dans la console ET dans un fichier à côté de l'exécutable : indispensable une fois
+# compilé sans console (Nuitka --windows-console-mode=disable), sinon les erreurs sont invisibles.
+CHEMIN_JOURNAL = Path(sys.argv[0]).resolve().with_suffix(".log")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(), logging.FileHandler(CHEMIN_JOURNAL, encoding="utf-8")],
+)
 log = logging.getLogger("nomenclatures")
 
 
@@ -475,31 +481,139 @@ def creer_themes() -> Themes:
 
 
 # ==============================================================================
-# INTERFACE GRAPHIQUE - DIALOGUES SYSTÈME (tkinter)
+# INTERFACE GRAPHIQUE - DIALOGUES SYSTÈME
 # ==============================================================================
+# Sous Windows, on appelle directement les boîtes de dialogue de Windows (via ctypes).
+# Pourquoi pas tkinter : une fois compilé avec Nuitka, tkinter doit embarquer Tcl/Tk et
+# il est appelé depuis le thread des callbacks de DearPyGui, deux sources de pannes.
+# Les appels Windows n'ont besoin de rien d'autre que Windows.
+# Hors Windows (développement), on se rabat sur tkinter.
 
-def _dialogue_tk(fonction, **options):
-    """Ouvre un dialogue tkinter natif au premier plan, sans fenêtre tkinter visible."""
-    racine = tk.Tk()
-    racine.withdraw()
-    racine.attributes("-topmost", True)
-    try:
-        return fonction(parent=racine, **options)
-    finally:
-        racine.destroy()
+TITRE_DIALOGUE_FICHIERS = "Choix des fichiers -txt- de nomenclature"
+TITRE_DIALOGUE_DOSSIER = "Choisir le dossier de nomenclatures"
 
 
-def demander_fichiers_txt() -> list[str]:
-    fichiers = _dialogue_tk(
-        filedialog.askopenfilenames,
-        title="Choix des fichiers -txt- de nomenclature",
-        filetypes=[("Fichiers texte", "*.txt"), ("Tous les fichiers", "*.*")],
-    )
-    return list(fichiers or [])
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
 
+    class _OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [
+            ("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND),
+            ("hInstance", wintypes.HINSTANCE), ("lpstrFilter", ctypes.c_wchar_p),
+            ("lpstrCustomFilter", ctypes.c_wchar_p), ("nMaxCustFilter", wintypes.DWORD),
+            ("nFilterIndex", wintypes.DWORD), ("lpstrFile", ctypes.c_wchar_p),
+            ("nMaxFile", wintypes.DWORD), ("lpstrFileTitle", ctypes.c_wchar_p),
+            ("nMaxFileTitle", wintypes.DWORD), ("lpstrInitialDir", ctypes.c_wchar_p),
+            ("lpstrTitle", ctypes.c_wchar_p), ("Flags", wintypes.DWORD),
+            ("nFileOffset", wintypes.WORD), ("nFileExtension", wintypes.WORD),
+            ("lpstrDefExt", ctypes.c_wchar_p), ("lCustData", wintypes.LPARAM),
+            ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", ctypes.c_wchar_p),
+            ("pvReserved", ctypes.c_void_p), ("dwReserved", wintypes.DWORD),
+            ("FlagsEx", wintypes.DWORD),
+        ]
 
-def demander_dossier() -> str:
-    return _dialogue_tk(filedialog.askdirectory, title="Choisir le dossier de nomenclatures") or ""
+    class _BROWSEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("hwndOwner", wintypes.HWND), ("pidlRoot", ctypes.c_void_p),
+            ("pszDisplayName", ctypes.c_wchar_p), ("lpszTitle", ctypes.c_wchar_p),
+            ("ulFlags", wintypes.UINT), ("lpfn", ctypes.c_void_p),
+            ("lParam", wintypes.LPARAM), ("iImage", ctypes.c_int),
+        ]
+
+    _comdlg32 = ctypes.WinDLL("comdlg32")
+    _shell32 = ctypes.WinDLL("shell32")
+    _ole32 = ctypes.WinDLL("ole32")
+    _user32 = ctypes.WinDLL("user32")
+
+    _comdlg32.GetOpenFileNameW.argtypes = [ctypes.POINTER(_OPENFILENAMEW)]
+    _comdlg32.GetOpenFileNameW.restype = wintypes.BOOL
+    _comdlg32.CommDlgExtendedError.restype = wintypes.DWORD
+    _shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(_BROWSEINFOW)]
+    _shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+    _shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    _shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+    _ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+    _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+
+    def demander_fichiers_txt() -> list[str]:
+        """Dialogue Windows "Ouvrir" avec sélection multiple."""
+        OFN_EXPLORER, OFN_ALLOWMULTISELECT = 0x00080000, 0x00000200
+        OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OFN_NOCHANGEDIR = 0x1000, 0x0800, 0x0008
+
+        # Le filtre est une suite de chaînes séparées par \0 et terminée par \0\0.
+        filtre = ctypes.create_unicode_buffer(
+            "Fichiers texte (*.txt)\0*.txt\0Tous les fichiers (*.*)\0*.*\0\0")
+        tampon = ctypes.create_unicode_buffer(65536)  # reçoit les chemins choisis
+
+        ofn = _OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(_OPENFILENAMEW)
+        ofn.hwndOwner = _user32.GetForegroundWindow()  # la fenêtre de l'application
+        ofn.lpstrFilter = ctypes.cast(filtre, ctypes.c_wchar_p)
+        ofn.nFilterIndex = 1
+        ofn.lpstrFile = ctypes.cast(tampon, ctypes.c_wchar_p)
+        ofn.nMaxFile = len(tampon)
+        ofn.lpstrTitle = TITRE_DIALOGUE_FICHIERS
+        ofn.Flags = (OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST
+                     | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR)
+
+        if not _comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+            code = _comdlg32.CommDlgExtendedError()
+            if code:  # 0 = l'utilisateur a annulé
+                raise OSError(f"Erreur de la boîte de dialogue Windows (code {code:#x})")
+            return []
+
+        # Résultat : "chemin_complet\0\0" pour un seul fichier,
+        # ou "dossier\0fichier1\0fichier2\0\0" pour plusieurs.
+        morceaux = tampon[:].split("\0\0", 1)[0].split("\0")
+        if len(morceaux) == 1:
+            return morceaux
+        dossier, *noms = morceaux
+        return [os.path.join(dossier, nom) for nom in noms]
+
+    def demander_dossier() -> str:
+        """Dialogue Windows de choix de dossier."""
+        BIF_RETURNONLYFSDIRS, BIF_NEWDIALOGSTYLE = 0x0001, 0x0040
+        _ole32.CoInitialize(None)  # requis par BIF_NEWDIALOGSTYLE (sans effet si déjà fait)
+
+        nom_affiche = ctypes.create_unicode_buffer(260)
+        infos = _BROWSEINFOW()
+        infos.hwndOwner = _user32.GetForegroundWindow()
+        infos.pszDisplayName = ctypes.cast(nom_affiche, ctypes.c_wchar_p)
+        infos.lpszTitle = TITRE_DIALOGUE_DOSSIER
+        infos.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+
+        pidl = _shell32.SHBrowseForFolderW(ctypes.byref(infos))
+        if not pidl:  # annulé
+            return ""
+        try:
+            chemin = ctypes.create_unicode_buffer(32768)
+            return chemin.value if _shell32.SHGetPathFromIDListW(pidl, chemin) else ""
+        finally:
+            _ole32.CoTaskMemFree(pidl)
+
+else:
+    def _dialogue_tk(fonction, **options):
+        """Dialogue tkinter au premier plan, sans fenêtre tkinter visible."""
+        import tkinter as tk  # importé seulement hors Windows
+        racine = tk.Tk()
+        racine.withdraw()
+        racine.attributes("-topmost", True)
+        try:
+            return fonction(parent=racine, **options)
+        finally:
+            racine.destroy()
+
+    def demander_fichiers_txt() -> list[str]:
+        from tkinter import filedialog
+        fichiers = _dialogue_tk(filedialog.askopenfilenames, title=TITRE_DIALOGUE_FICHIERS,
+                                filetypes=[("Fichiers texte", "*.txt"), ("Tous les fichiers", "*.*")])
+        return list(fichiers or [])
+
+    def demander_dossier() -> str:
+        from tkinter import filedialog
+        return _dialogue_tk(filedialog.askdirectory, title=TITRE_DIALOGUE_DOSSIER) or ""
 
 
 # ==============================================================================
@@ -763,7 +877,7 @@ class NomenclatureApp:
     def _choisir_fichiers(self) -> None:
         if self.occupe:
             return
-        fichiers = demander_fichiers_txt()
+        fichiers = self._ouvrir_dialogue(demander_fichiers_txt)
         if not fichiers:
             return
         self.fichiers = fichiers
@@ -775,11 +889,21 @@ class NomenclatureApp:
     def _choisir_dossier(self) -> None:
         if self.occupe:
             return
-        dossier = demander_dossier()
+        dossier = self._ouvrir_dialogue(demander_dossier)
         if dossier:
             self.dossier_source = dossier
             dpg.set_value("champ_dossier", dossier)
             self._statut("pret", "Dossier source sélectionné.")
+
+    def _ouvrir_dialogue(self, dialogue):
+        """Ouvre une boîte de dialogue système ; en cas d'échec, l'erreur est affichée et journalisée."""
+        try:
+            return dialogue()
+        except Exception as exc:
+            log.exception("Échec de la boîte de dialogue")
+            self._message("erreur", "Boîte de dialogue indisponible",
+                          f"{exc}\n\nDétails dans le journal :\n{CHEMIN_JOURNAL}")
+            return None
 
     def _lancer_traitement(self) -> None:
         if not self.fichiers:
