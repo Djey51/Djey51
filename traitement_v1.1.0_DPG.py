@@ -337,6 +337,26 @@ def charger_polices() -> Polices:
     return Polices()
 
 
+def rappel(action, *, avec_valeur: bool = False):
+    """Adapte une action (souvent une méthode) en callback DearPyGui.
+
+    DearPyGui compte les paramètres du callback pour savoir combien d'arguments lui passer.
+    Une fois compilé avec Nuitka, il ne reconnaît plus les méthodes comme telles, se trompe
+    dans ce compte, et l'appel échoue en silence : les boutons semblent inactifs.
+    On lui donne donc toujours une simple fonction à 3 paramètres (sender, app_data,
+    user_data), qui appelle l'action et journalise toute erreur.
+    """
+    def callback(sender=None, app_data=None, user_data=None):
+        try:
+            if avec_valeur:
+                action(app_data)
+            else:
+                action()
+        except Exception:
+            log.exception("Erreur dans le callback %s", getattr(action, "__name__", action))
+    return callback
+
+
 def appliquer_police(item, police) -> None:
     """bind_item_font tolérant l'absence de police."""
     if police is not None:
@@ -778,7 +798,7 @@ class NomenclatureApp:
         return item
 
     def _bouton(self, libelle, callback, tag, secondaire=False, largeur=-1):
-        item = dpg.add_button(label=libelle, callback=callback, tag=tag, width=largeur, height=38)
+        item = dpg.add_button(label=libelle, callback=rappel(callback), tag=tag, width=largeur, height=38)
         appliquer_police(item, self.polices.grasse)
         if secondaire:
             dpg.bind_item_theme(item, self.themes.bouton_secondaire)
@@ -864,7 +884,7 @@ class NomenclatureApp:
                 if entree is None:
                     dpg.add_separator()
                 else:
-                    dpg.add_menu_item(label=entree[0], callback=entree[1])
+                    dpg.add_menu_item(label=entree[0], callback=rappel(entree[1]))
 
     def _dessiner_icone_engrenage(self, taille: int) -> None:
         """Carré bleu arrondi contenant un engrenage stylisé."""
@@ -919,7 +939,7 @@ class NomenclatureApp:
                     self._texte("Dossier source")
                     dpg.add_input_text(tag="champ_dossier", width=-20,
                                        hint="Collez un chemin ou cliquez sur Parcourir...",
-                                       callback=self._dossier_saisi)
+                                       callback=rappel(self._dossier_saisi, avec_valeur=True))
                 with dpg.group():
                     dpg.add_spacer(height=20)
                     self._bouton("Parcourir...", self._choisir_dossier, "btn_dossier", secondaire=True)
@@ -996,7 +1016,7 @@ class NomenclatureApp:
             dpg.set_value("champ_dossier", dossier)
             self._statut("pret", "Dossier source sélectionné.")
 
-    def _dossier_saisi(self, _sender, valeur) -> None:
+    def _dossier_saisi(self, valeur) -> None:
         """Chemin tapé ou collé dans le champ (les guillemets d'un "Copier en tant que chemin" sont retirés)."""
         self.dossier_source = valeur.strip().strip('"')
 
